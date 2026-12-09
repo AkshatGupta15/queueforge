@@ -1,0 +1,14 @@
+# binaries
+/bin/
+/queueforge
+/qf-worker
+
+# runtime data
+/data/
+*.journal
+*.journal.tmp
+
+# os / editor
+.DS_Store
+.idea/
+.vscode/
