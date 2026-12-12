@@ -5,6 +5,7 @@ package queue
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -16,10 +17,18 @@ var (
 	ErrNotDead   = errors.New("job is not in the dead-letter queue")
 )
 
+// Store receives every job state change so it can be made durable.
+// The broker calls it while holding its lock, so writes arrive in order.
+type Store interface {
+	Put(j *Job) error
+	Delete(id string) error
+}
+
 // Options configures a Broker. Zero values get sensible defaults.
 type Options struct {
 	MaxAttempts int              // default attempts per job (default 5)
 	Backoff     Backoff          // retry delay policy (zero = retry immediately)
+	Store       Store            // durability hook (nil = memory only)
 	Now         func() time.Time // clock, swappable in tests (default time.Now)
 }
 
@@ -41,6 +50,10 @@ type Broker struct {
 	delayed *jobHeap            // jobs waiting for RunAt, all queues
 	leased  map[string]*Job     // jobs currently held by workers
 	totals  Totals
+
+	// storeErr is sticky: after one failed write the broker refuses further
+	// changes, because memory and disk no longer agree.
+	storeErr error
 }
 
 // Totals are lifetime counters.
@@ -75,6 +88,9 @@ func (b *Broker) Enqueue(queue string, payload json.RawMessage, o EnqueueOptions
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.storeErr != nil {
+		return Job{}, b.storeErr
+	}
 
 	now := b.opts.Now()
 	b.seq++
@@ -95,7 +111,8 @@ func (b *Broker) Enqueue(queue string, payload json.RawMessage, o EnqueueOptions
 	b.jobs[j.ID] = j
 	b.schedule(j, now)
 	b.totals.Enqueued++
-	return *j, nil
+	b.persist(j)
+	return *j, b.storeErr
 }
 
 // Lease hands out up to max runnable jobs from queue. Each job stays
@@ -108,6 +125,9 @@ func (b *Broker) Lease(queue string, max int, visibility time.Duration) ([]Job, 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if b.storeErr != nil {
+		return nil, b.storeErr
+	}
 	now := b.opts.Now()
 	b.tick(now)
 
@@ -120,9 +140,10 @@ func (b *Broker) Lease(queue string, max int, visibility time.Duration) ([]Job, 
 		j.LeaseToken = randomHex(8)
 		j.LeaseUntil = now.Add(visibility)
 		b.leased[j.ID] = j
+		b.persist(j)
 		out = append(out, *j)
 	}
-	return out, nil
+	return out, b.storeErr
 }
 
 // Ack marks a leased job as done and forgets it.
@@ -137,7 +158,8 @@ func (b *Broker) Ack(id, token string) error {
 	delete(b.leased, id)
 	delete(b.jobs, id)
 	b.totals.Done++
-	return nil
+	b.forget(id)
+	return b.storeErr
 }
 
 // Nack reports that a leased job failed. It is retried after a backoff
@@ -153,7 +175,7 @@ func (b *Broker) Nack(id, token, reason string) error {
 		return err
 	}
 	b.fail(j, reason, now)
-	return nil
+	return b.storeErr
 }
 
 // Tick expires overdue leases and releases delayed jobs that are due.
@@ -196,7 +218,35 @@ func (b *Broker) Requeue(id string) error {
 	j.Attempts = 0
 	j.RunAt = now
 	b.schedule(j, now)
-	return nil
+	b.persist(j)
+	return b.storeErr
+}
+
+// Restore loads jobs read back from a Store, e.g. after a restart. Call it
+// before the broker is used. Leased jobs keep their lease: if the worker is
+// still alive it can ack, otherwise the lease expires and the job is retried.
+func (b *Broker) Restore(jobs []*Job) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	now := b.opts.Now()
+	for _, j := range jobs {
+		b.jobs[j.ID] = j
+		b.seq = max(b.seq, j.Seq)
+		switch j.State {
+		case StatePending:
+			b.schedule(j, now)
+		case StateLeased:
+			b.leased[j.ID] = j
+		}
+	}
+}
+
+// StoreErr reports the write error that stopped the broker, if any.
+func (b *Broker) StoreErr() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.storeErr
 }
 
 // Get returns a copy of a live job.
@@ -260,6 +310,24 @@ func (b *Broker) holder(id, token string) (*Job, error) {
 	return j, nil
 }
 
+func (b *Broker) persist(j *Job) {
+	if b.opts.Store == nil || b.storeErr != nil {
+		return
+	}
+	if err := b.opts.Store.Put(j); err != nil {
+		b.storeErr = fmt.Errorf("store write failed: %w", err)
+	}
+}
+
+func (b *Broker) forget(id string) {
+	if b.opts.Store == nil || b.storeErr != nil {
+		return
+	}
+	if err := b.opts.Store.Delete(id); err != nil {
+		b.storeErr = fmt.Errorf("store delete failed: %w", err)
+	}
+}
+
 // fail ends a lease that did not succeed: retry later or bury it.
 func (b *Broker) fail(j *Job, reason string, now time.Time) {
 	delete(b.leased, j.ID)
@@ -270,12 +338,14 @@ func (b *Broker) fail(j *Job, reason string, now time.Time) {
 	if j.Attempts >= j.MaxAttempts {
 		j.State = StateDead
 		b.totals.Dead++
+		b.persist(j)
 		return
 	}
 	j.State = StatePending
 	j.RunAt = now.Add(b.opts.Backoff.Delay(j.Attempts))
 	b.schedule(j, now)
 	b.totals.Retried++
+	b.persist(j)
 }
 
 // tick does the time-driven work: expire leases, then release due jobs.
