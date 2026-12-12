@@ -5,6 +5,7 @@ package queue
 import (
 	"encoding/json"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 )
@@ -12,11 +13,13 @@ import (
 var (
 	ErrNotFound  = errors.New("job not found")
 	ErrLeaseLost = errors.New("lease expired or token mismatch")
+	ErrNotDead   = errors.New("job is not in the dead-letter queue")
 )
 
 // Options configures a Broker. Zero values get sensible defaults.
 type Options struct {
 	MaxAttempts int              // default attempts per job (default 5)
+	Backoff     Backoff          // retry delay policy (zero = retry immediately)
 	Now         func() time.Time // clock, swappable in tests (default time.Now)
 }
 
@@ -44,6 +47,9 @@ type Broker struct {
 type Totals struct {
 	Enqueued uint64 `json:"enqueued"`
 	Done     uint64 `json:"done"`
+	Retried  uint64 `json:"retried"`
+	Expired  uint64 `json:"expired"` // leases that ran out
+	Dead     uint64 `json:"dead"`
 }
 
 func New(opts Options) *Broker {
@@ -103,7 +109,7 @@ func (b *Broker) Lease(queue string, max int, visibility time.Duration) ([]Job, 
 	defer b.mu.Unlock()
 
 	now := b.opts.Now()
-	b.promote(now)
+	b.tick(now)
 
 	var out []Job
 	h := b.ready[queue]
@@ -124,12 +130,72 @@ func (b *Broker) Ack(id, token string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	b.tick(b.opts.Now())
 	if _, err := b.holder(id, token); err != nil {
 		return err
 	}
 	delete(b.leased, id)
 	delete(b.jobs, id)
 	b.totals.Done++
+	return nil
+}
+
+// Nack reports that a leased job failed. It is retried after a backoff
+// delay, or moved to the dead-letter queue once its attempts are used up.
+func (b *Broker) Nack(id, token, reason string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	now := b.opts.Now()
+	b.tick(now)
+	j, err := b.holder(id, token)
+	if err != nil {
+		return err
+	}
+	b.fail(j, reason, now)
+	return nil
+}
+
+// Tick expires overdue leases and releases delayed jobs that are due.
+// Every operation already does this lazily; call Tick on a timer so it
+// also happens when there is no traffic.
+func (b *Broker) Tick() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tick(b.opts.Now())
+}
+
+// Dead lists the dead-letter jobs of a queue.
+func (b *Broker) Dead(queue string) []Job {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []Job
+	for _, j := range b.jobs {
+		if j.Queue == queue && j.State == StateDead {
+			out = append(out, *j)
+		}
+	}
+	sort.Slice(out, func(i, k int) bool { return out[i].Seq < out[k].Seq })
+	return out
+}
+
+// Requeue gives a dead job a fresh set of attempts.
+func (b *Broker) Requeue(id string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	j, ok := b.jobs[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if j.State != StateDead {
+		return ErrNotDead
+	}
+	now := b.opts.Now()
+	j.State = StatePending
+	j.Attempts = 0
+	j.RunAt = now
+	b.schedule(j, now)
 	return nil
 }
 
@@ -160,7 +226,7 @@ type Stats struct {
 func (b *Broker) Stats() Stats {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.promote(b.opts.Now())
+	b.tick(b.opts.Now())
 
 	s := Stats{Queues: make(map[string]QueueStats), Totals: b.totals}
 	for _, j := range b.jobs {
@@ -192,6 +258,37 @@ func (b *Broker) holder(id, token string) (*Job, error) {
 		return nil, ErrLeaseLost
 	}
 	return j, nil
+}
+
+// fail ends a lease that did not succeed: retry later or bury it.
+func (b *Broker) fail(j *Job, reason string, now time.Time) {
+	delete(b.leased, j.ID)
+	j.LeaseToken = ""
+	j.LeaseUntil = time.Time{}
+	j.LastError = reason
+
+	if j.Attempts >= j.MaxAttempts {
+		j.State = StateDead
+		b.totals.Dead++
+		return
+	}
+	j.State = StatePending
+	j.RunAt = now.Add(b.opts.Backoff.Delay(j.Attempts))
+	b.schedule(j, now)
+	b.totals.Retried++
+}
+
+// tick does the time-driven work: expire leases, then release due jobs.
+// A linear scan over leased jobs is fine at prototype scale; a heap ordered
+// by LeaseUntil would make it O(log n).
+func (b *Broker) tick(now time.Time) {
+	for _, j := range b.leased {
+		if now.After(j.LeaseUntil) {
+			b.totals.Expired++
+			b.fail(j, "lease expired", now)
+		}
+	}
+	b.promote(now)
 }
 
 // schedule puts a pending job on the delay heap or its ready heap.
