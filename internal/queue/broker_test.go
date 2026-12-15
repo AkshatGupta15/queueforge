@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -122,5 +123,26 @@ func TestBackoffGrowsAndIsCapped(t *testing.T) {
 				t.Fatalf("attempt %d: delay %v outside [%v, %v]", attempt, d, ceiling/2, ceiling)
 			}
 		}
+	}
+}
+
+func TestLeaseWaitWakesOnEnqueue(t *testing.T) {
+	b := New(Options{}) // real clock: this test is about goroutines
+	got := make(chan []Job)
+	go func() {
+		jobs, _ := b.LeaseWait(context.Background(), "emails", 1, time.Minute, 5*time.Second)
+		got <- jobs
+	}()
+
+	time.Sleep(50 * time.Millisecond) // let the worker start waiting
+	mustEnqueue(t, b, EnqueueOptions{})
+
+	select {
+	case jobs := <-got:
+		if len(jobs) != 1 {
+			t.Fatalf("want 1 job, got %d", len(jobs))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiting worker was not woken by the enqueue")
 	}
 }

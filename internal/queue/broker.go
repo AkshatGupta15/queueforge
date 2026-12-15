@@ -3,6 +3,7 @@
 package queue
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +52,10 @@ type Broker struct {
 	leased  map[string]*Job     // jobs currently held by workers
 	totals  Totals
 
+	// wake is closed (and replaced) whenever a job becomes runnable, which
+	// wakes every goroutine blocked in LeaseWait at once.
+	wake chan struct{}
+
 	// storeErr is sticky: after one failed write the broker refuses further
 	// changes, because memory and disk no longer agree.
 	storeErr error
@@ -78,6 +83,7 @@ func New(opts Options) *Broker {
 		ready:   make(map[string]*jobHeap),
 		delayed: newDelayHeap(),
 		leased:  make(map[string]*Job),
+		wake:    make(chan struct{}),
 	}
 }
 
@@ -144,6 +150,47 @@ func (b *Broker) Lease(queue string, max int, visibility time.Duration) ([]Job, 
 		out = append(out, *j)
 	}
 	return out, b.storeErr
+}
+
+// LeaseWait is Lease with long polling: if nothing is ready it blocks for up
+// to wait until a job shows up, ctx is cancelled, or time runs out.
+func (b *Broker) LeaseWait(ctx context.Context, queue string, max int, visibility, wait time.Duration) ([]Job, error) {
+	timeout := time.NewTimer(wait)
+	defer timeout.Stop()
+	for {
+		// Grab the channel *before* trying, so a job that arrives between
+		// an empty Lease and the select still wakes us (no lost wakeup).
+		b.mu.Lock()
+		woken := b.wake
+		b.mu.Unlock()
+
+		jobs, err := b.Lease(queue, max, visibility)
+		if err != nil || len(jobs) > 0 {
+			return jobs, err
+		}
+		select {
+		case <-woken:
+		case <-timeout.C:
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// Run calls Tick every interval until ctx is done, so leases expire and
+// delayed jobs wake long-polling workers even when nothing else happens.
+func (b *Broker) Run(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			b.Tick()
+		}
+	}
 }
 
 // Ack marks a leased job as done and forgets it.
@@ -368,6 +415,7 @@ func (b *Broker) schedule(j *Job, now time.Time) {
 		return
 	}
 	b.readyHeap(j.Queue).push(j)
+	b.signal()
 }
 
 // promote moves delayed jobs whose time has come onto their ready heaps.
@@ -375,7 +423,14 @@ func (b *Broker) promote(now time.Time) {
 	for b.delayed.Len() > 0 && !b.delayed.peek().RunAt.After(now) {
 		j := b.delayed.pop()
 		b.readyHeap(j.Queue).push(j)
+		b.signal()
 	}
+}
+
+// signal wakes all LeaseWait callers. Closing a channel is a broadcast.
+func (b *Broker) signal() {
+	close(b.wake)
+	b.wake = make(chan struct{})
 }
 
 func (b *Broker) readyHeap(queue string) *jobHeap {
