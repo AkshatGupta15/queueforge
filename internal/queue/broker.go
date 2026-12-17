@@ -16,6 +16,7 @@ var (
 	ErrNotFound  = errors.New("job not found")
 	ErrLeaseLost = errors.New("lease expired or token mismatch")
 	ErrNotDead   = errors.New("job is not in the dead-letter queue")
+	ErrInvalid   = errors.New("invalid request")
 )
 
 // Store receives every job state change so it can be made durable.
@@ -90,7 +91,7 @@ func New(opts Options) *Broker {
 // Enqueue adds a job and returns a copy of it.
 func (b *Broker) Enqueue(queue string, payload json.RawMessage, o EnqueueOptions) (Job, error) {
 	if queue == "" {
-		return Job{}, errors.New("queue name is required")
+		return Job{}, fmt.Errorf("%w: queue name is required", ErrInvalid)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
