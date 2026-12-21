@@ -1,5 +1,11 @@
 # QueueForge
 
+![Go](https://img.shields.io/badge/Go-1.22+-00ADD8?logo=go&logoColor=white)
+![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
+![License](https://img.shields.io/badge/license-MIT-blue)
+
+**[Project page and live visualization →](https://akshatgupta15.github.io/queueforge/)**
+
 A small, durable job queue written in Go to learn how tools like Sidekiq,
 BullMQ and SQS work under the hood. Standard library only, no external dependencies.
 
