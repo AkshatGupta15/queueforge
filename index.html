@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QueueForge: a durable job queue in Go</title>
+<meta name="description" content="A small, durable job queue written in Go with only the standard library: priorities, leases, retries with backoff, dead-letter queue and an append-only journal.">
+<meta property="og:title" content="QueueForge: a durable job queue in Go">
+<meta property="og:description" content="Priorities, leases, retries with backoff, dead-letter queue, append-only journal. Standard library only.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%2300ADD8'/><path d='M8 11h16M8 16h11M8 21h7' stroke='%230b1220' stroke-width='3' stroke-linecap='round'/></svg>">
+<style>
+  :root {
+    --bg: #0b1220; --panel: #111a2e; --line: #1f2a44; --text: #e6ebf5; --muted: #8b97b1;
+    --accent: #00add8; --ok: #3ecf8e; --warn: #f5a524; --bad: #f2555a; --lease: #8b7cf6;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
+  code, pre { font-family: var(--mono); }
+
+  nav { display: flex; justify-content: space-between; align-items: center; padding: 20px 0; }
+  nav .logo { font-weight: 700; letter-spacing: .3px; color: var(--text); }
+  nav .logo span { color: var(--accent); }
+  nav .links a { color: var(--muted); margin-left: 22px; font-size: 15px; }
+
+  .hero { padding: 64px 0 40px; }
+  .tag { display: inline-block; font: 13px var(--mono); color: var(--accent); border: 1px solid #00add855; border-radius: 99px; padding: 3px 12px; margin-bottom: 18px; }
+  h1 { font-size: clamp(36px, 6vw, 58px); line-height: 1.08; margin: 0 0 18px; letter-spacing: -1px; }
+  h1 em { font-style: normal; color: var(--accent); }
+  .lead { color: var(--muted); font-size: 19px; max-width: 640px; margin: 0 0 30px; }
+  .btn { display: inline-block; padding: 11px 20px; border-radius: 9px; font-weight: 600; font-size: 15px; margin: 0 10px 10px 0; }
+  .btn.primary { background: var(--accent); color: #06121d; }
+  .btn.ghost { border: 1px solid var(--line); color: var(--text); }
+  .btn:hover { text-decoration: none; filter: brightness(1.1); }
+  .stack { color: var(--muted); font: 13px var(--mono); margin-top: 18px; }
+
+  section { padding: 56px 0; border-top: 1px solid var(--line); }
+  h2 { font-size: 28px; margin: 0 0 8px; letter-spacing: -.4px; }
+  .sub { color: var(--muted); margin: 0 0 28px; }
+
+  /* simulation */
+  .sim { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 18px; }
+  .controls button { background: #19243d; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px 14px; font: 14px system-ui, sans-serif; cursor: pointer; }
+  .controls button:hover { border-color: var(--accent); }
+  .controls label { color: var(--muted); font-size: 14px; display: flex; align-items: center; gap: 8px; margin-left: auto; }
+  .lanes { display: grid; grid-template-columns: 1.2fr 1.4fr 1fr 1fr; gap: 12px; }
+  .lane { background: #0d1527; border: 1px solid var(--line); border-radius: 10px; padding: 12px; min-height: 210px; }
+  .lane h3 { margin: 0 0 10px; font: 600 12px var(--mono); text-transform: uppercase; letter-spacing: 1px; color: var(--muted); display: flex; justify-content: space-between; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; align-content: flex-start; }
+  .chip { font: 12px var(--mono); padding: 3px 8px; border-radius: 6px; background: #00add822; color: var(--accent); border: 1px solid #00add855; animation: pop .25s ease; }
+  .chip.p { background: #00add844; font-weight: 700; }
+  .chip.retry { background: #f5a52422; color: var(--warn); border-color: #f5a52455; }
+  .chip.dead { background: #f2555a22; color: var(--bad); border-color: #f2555a55; }
+  .worker { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); margin-bottom: 8px; font: 12px var(--mono); }
+  .worker .bar { flex: 1; height: 6px; background: #1a2540; border-radius: 3px; overflow: hidden; }
+  .worker .bar i { display: block; height: 100%; background: var(--lease); width: 0; }
+  .worker.idle { color: var(--muted); }
+  .worker.crashed { border-color: #f2555a88; color: var(--bad); }
+  .worker button { background: none; border: 1px solid var(--line); color: var(--muted); border-radius: 5px; font: 11px var(--mono); padding: 2px 6px; cursor: pointer; }
+  .worker button:hover { color: var(--bad); border-color: var(--bad); }
+  .stats { display: flex; flex-wrap: wrap; gap: 22px; margin-top: 16px; font: 13px var(--mono); color: var(--muted); }
+  .stats b { color: var(--text); font-weight: 600; }
+  .log { margin-top: 14px; height: 96px; overflow: hidden; font: 12px/1.6 var(--mono); color: var(--muted); background: #0a1120; border-radius: 8px; padding: 8px 12px; }
+  .log .ok { color: var(--ok); } .log .bad { color: var(--bad); } .log .warn { color: var(--warn); }
+  .note { color: var(--muted); font-size: 13px; margin-top: 12px; }
+  @keyframes pop { from { transform: scale(.6); opacity: 0; } to { transform: none; opacity: 1; } }
+
+  /* features */
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+  .card h3 { margin: 0 0 6px; font-size: 16px; }
+  .card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+  .card code { color: var(--accent); font-size: 13px; }
+
+  /* lifecycle */
+  .flow { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font: 14px var(--mono); margin-bottom: 26px; }
+  .st { padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); }
+  .st.pending { color: var(--accent); } .st.leased { color: var(--lease); } .st.done { color: var(--ok); } .st.dead { color: var(--bad); }
+  .arrow { color: var(--muted); font-size: 13px; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  pre { background: #0a1120; border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; overflow-x: auto; font-size: 13.5px; line-height: 1.55; margin: 0; color: #c9d3e6; }
+  pre .c { color: #5f6c88; } pre .k { color: var(--accent); }
+
+  footer { padding: 36px 0 60px; color: var(--muted); font-size: 14px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+
+  @media (max-width: 820px) {
+    .lanes { grid-template-columns: 1fr 1fr; }
+    .grid, .two { grid-template-columns: 1fr; }
+    nav .links a:not(:last-child) { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) { .chip { animation: none; } html { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="logo" href="#">Queue<span>Forge</span></a>
+    <div class="links">
+      <a href="#demo">Demo</a>
+      <a href="#features">Features</a>
+      <a href="#how">How it works</a>
+      <a href="https://github.com/AkshatGupta15/queueforge">GitHub</a>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <div class="tag">Go · standard library only</div>
+    <h1>A durable job queue,<br>built from <em>first principles</em>.</h1>
+    <p class="lead">QueueForge hands background jobs to workers and makes sure none get lost. It uses leases, retries with exponential backoff, a dead-letter queue and a crash-safe journal. I built it to learn how Sidekiq, BullMQ and SQS work inside.</p>
+    <a class="btn primary" href="https://github.com/AkshatGupta15/queueforge">View the code</a>
+    <a class="btn ghost" href="#demo">Watch it work ↓</a>
+    <div class="stack">Go 1.22 · net/http · container/heap · ~1,300 lines · 0 dependencies</div>
+  </header>
+
+  <section id="demo">
+    <h2>See the job lifecycle</h2>
+    <p class="sub">Jobs flow from ready, to leased by a worker, then to done, retry or dead. Crash a worker and its job comes back after the lease expires.</p>
+    <div class="sim">
+      <div class="controls">
+        <button id="add">+ Enqueue 5 jobs</button>
+        <button id="addp">+ High-priority job</button>
+        <button id="pause">Pause</button>
+        <label>failure rate <input id="fail" type="range" min="0" max="80" value="30"> <span id="failv">30%</span></label>
+      </div>
+      <div class="lanes">
+        <div class="lane"><h3>Ready <span id="nReady">0</span></h3><div class="chips" id="ready"></div></div>
+        <div class="lane"><h3>Leased <span>workers</span></h3><div id="workers"></div></div>
+        <div class="lane"><h3>Retrying <span id="nRetry">0</span></h3><div class="chips" id="retry"></div></div>
+        <div class="lane"><h3>Dead-letter <span id="nDead">0</span></h3><div class="chips" id="dead"></div></div>
+      </div>
+      <div class="stats">
+        <span>enqueued <b id="sEnq">0</b></span><span>done <b id="sDone">0</b></span>
+        <span>retried <b id="sRetried">0</b></span><span>leases expired <b id="sExp">0</b></span><span>max attempts <b>3</b></span>
+      </div>
+      <div class="log" id="log"></div>
+    </div>
+    <p class="note">This is a simulation in your browser that mirrors the broker's rules: priority then FIFO, attempts counted at lease time, exponential backoff with jitter, and dead after max attempts. The real thing is the Go server in the repo.</p>
+  </section>
+
+  <section id="features">
+    <h2>What's inside</h2>
+    <p class="sub">Each feature is a classic distributed-systems idea, built by hand.</p>
+    <div class="grid">
+      <div class="card"><h3>Leases &amp; visibility timeout</h3><p>A leased job is hidden until <code>lease_until</code>. If the worker dies, the job comes back: at-least-once delivery.</p></div>
+      <div class="card"><h3>Fencing tokens</h3><p>Every lease gets a random token. A slow worker acking a job that someone else now owns gets <code>409 Conflict</code>.</p></div>
+      <div class="card"><h3>Backoff with jitter</h3><p>Retries wait <code>base·2ⁿ</code> plus random jitter, so a burst of failures doesn't stampede the downstream service.</p></div>
+      <div class="card"><h3>Dead-letter queue</h3><p>Poison jobs stop after max attempts and keep their last error, ready to inspect and requeue.</p></div>
+      <div class="card"><h3>Append-only journal</h3><p>Every state change is a JSON line. Replay on boot, tolerate torn writes, compact with an atomic rename, optional fsync.</p></div>
+      <div class="card"><h3>Long polling</h3><p>Idle workers block on the server. A closed-channel broadcast wakes them the moment a job is ready.</p></div>
+      <div class="card"><h3>Priorities &amp; delays</h3><p>Per-queue binary heaps (priority, then FIFO) plus a delay heap ordered by <code>run_at</code>.</p></div>
+      <div class="card"><h3>Graceful shutdown</h3><p>SIGTERM ends long polls, drains in-flight requests, then syncs the journal. Workers finish their current job first.</p></div>
+      <div class="card"><h3>Worker library</h3><p>Concurrent worker pool with panic recovery and per-job timeouts tied to the lease.</p></div>
+    </div>
+  </section>
+
+  <section id="how">
+    <h2>How a job moves</h2>
+    <p class="sub">One mutex-guarded broker, a few heaps, and a journal that records every transition.</p>
+    <div class="flow">
+      <span class="st pending">pending</span><span class="arrow">lease →</span>
+      <span class="st leased">leased</span><span class="arrow">ack →</span>
+      <span class="st done">done</span>
+      <span class="arrow">&nbsp;|&nbsp; leased — nack / expired →</span>
+      <span class="st pending">pending (backoff)</span><span class="arrow">attempts used up →</span>
+      <span class="st dead">dead</span>
+    </div>
+    <div class="two">
+<pre><span class="c"># run the server and a demo worker</span>
+<span class="k">go run</span> ./cmd/queueforge
+<span class="k">go run</span> ./cmd/qf-worker -enqueue 20 -fail-rate 0.3
+
+<span class="c"># enqueue, lease, ack over HTTP</span>
+curl -XPOST :8080/queues/email/jobs \
+  -d '{"payload":{"to":"a@b.c"},"priority":5}'
+curl -XPOST :8080/queues/email/lease \
+  -d '{"visibility_ms":30000,"wait_ms":10000}'
+curl -XPOST :8080/jobs/&lt;id&gt;/ack \
+  -d '{"lease_token":"&lt;token&gt;"}'</pre>
+<pre><span class="c">// a worker, in Go</span>
+w := &amp;client.Worker{
+    Client:      client.New(<span class="k">"http://localhost:8080"</span>),
+    Queue:       <span class="k">"email"</span>,
+    Concurrency: 8,
+    Handler: <span class="k">func</span>(ctx context.Context, j client.Job) <span class="k">error</span> {
+        <span class="k">return</span> sendEmail(ctx, j.Payload)
+        <span class="c">// error → retried with backoff</span>
+    },
+}
+w.Run(ctx) <span class="c">// cancel ctx to drain and stop</span></pre>
+    </div>
+  </section>
+
+  <footer>
+    <span>QueueForge is a learning project by <a href="https://github.com/AkshatGupta15">@AkshatGupta15</a>.</span>
+    <span><a href="https://github.com/AkshatGupta15/queueforge/blob/main/docs/architecture.md">Architecture notes</a> · MIT license</span>
+  </footer>
+</div>
+
+<script>
+// A small browser model of the broker's rules. It is not the Go code.
+(() => {
+  const MAX_ATTEMPTS = 3, VISIBILITY = 4000, BASE = 800, CAP = 4000;
+  const $ = id => document.getElementById(id);
+  let seq = 0, paused = false, failRate = 0.3;
+  const ready = [], retrying = [], dead = [];
+  const stats = { enq: 0, done: 0, retried: 0, exp: 0 };
+  const workers = [0, 1, 2].map(i => ({ id: i + 1, job: null, crashed: false }));
+
+  const log = (msg, cls = "") => {
+    const el = $("log"), line = document.createElement("div");
+    line.className = cls; line.textContent = msg;
+    el.prepend(line);
+    while (el.children.length > 6) el.lastChild.remove();
+  };
+  const enqueue = (priority = 0) => {
+    const job = { id: ++seq, priority, attempts: 0 };
+    ready.push(job); stats.enq++;
+  };
+  const backoff = n => { const d = Math.min(CAP, BASE * 2 ** (n - 1)); return d / 2 + Math.random() * d / 2; };
+  const fail = (job, now, reason) => {
+    if (job.attempts >= MAX_ATTEMPTS) { dead.push(job); log(`job #${job.id} → dead-letter (${reason})`, "bad"); return; }
+    job.runAt = now + backoff(job.attempts); retrying.push(job); stats.retried++;
+    log(`job #${job.id} attempt ${job.attempts} failed: ${reason}, retry in ${((job.runAt - now) / 1000).toFixed(1)}s`, "warn");
+  };
+
+  function tick() {
+    const now = performance.now();
+    if (paused) return render(now);
+    // promote due retries
+    for (let i = retrying.length - 1; i >= 0; i--) if (retrying[i].runAt <= now) ready.push(...retrying.splice(i, 1));
+    // priority desc, then FIFO
+    ready.sort((a, b) => b.priority - a.priority || a.id - b.id);
+    for (const w of workers) {
+      const j = w.job;
+      if (j && now >= j.leaseUntil) { w.job = null; stats.exp++; fail(j, now, "lease expired"); }
+      else if (j && !w.crashed && now >= j.finishAt) {
+        w.job = null;
+        if (j.willFail) fail(j, now, "handler error");
+        else { stats.done++; log(`job #${j.id} done on attempt ${j.attempts}`, "ok"); }
+      }
+      if (!w.job && !w.crashed && ready.length) {
+        const job = ready.shift();
+        job.attempts++;
+        job.leasedAt = now; job.leaseUntil = now + VISIBILITY;
+        job.finishAt = now + 600 + Math.random() * 1400;
+        job.willFail = Math.random() < failRate;
+        w.job = job;
+      }
+    }
+    render(now);
+  }
+
+  function chips(el, list, cls) {
+    el.innerHTML = list.slice(0, 40).map(j => `<span class="chip ${cls} ${j.priority ? "p" : ""}">#${j.id}${j.priority ? "★" : ""}${j.attempts ? "·" + j.attempts : ""}</span>`).join("");
+  }
+  function render(now) {
+    chips($("ready"), ready, ""); chips($("retry"), retrying, "retry"); chips($("dead"), dead, "dead");
+    $("nReady").textContent = ready.length; $("nRetry").textContent = retrying.length; $("nDead").textContent = dead.length;
+    $("workers").innerHTML = workers.map(w => {
+      const j = w.job;
+      const pct = j ? Math.min(100, (now - j.leasedAt) / (w.crashed ? VISIBILITY : j.finishAt - j.leasedAt) * 100) : 0;
+      const label = w.crashed ? (j ? `#${j.id} lease…` : "crashed") : j ? `#${j.id} try ${j.attempts}` : "idle";
+      const btn = w.crashed ? `<button data-w="${w.id}">restart</button>` : `<button data-w="${w.id}">crash</button>`;
+      return `<div class="worker ${w.crashed ? "crashed" : j ? "" : "idle"}">w${w.id} <span style="min-width:78px">${label}</span><span class="bar"><i style="width:${pct}%"></i></span>${btn}</div>`;
+    }).join("");
+    $("sEnq").textContent = stats.enq; $("sDone").textContent = stats.done;
+    $("sRetried").textContent = stats.retried; $("sExp").textContent = stats.exp;
+  }
+
+  $("workers").addEventListener("click", e => {
+    const id = e.target.dataset.w; if (!id) return;
+    const w = workers[id - 1];
+    w.crashed = !w.crashed;
+    log(w.crashed ? `worker w${id} crashed${w.job ? `, job #${w.job.id} stays leased until timeout` : ""}` : `worker w${id} restarted`, w.crashed ? "bad" : "");
+  });
+  $("add").onclick = () => { for (let i = 0; i < 5; i++) enqueue(); };
+  $("addp").onclick = () => enqueue(10);
+  $("pause").onclick = e => { paused = !paused; e.target.textContent = paused ? "Resume" : "Pause"; };
+  $("fail").oninput = e => { failRate = e.target.value / 100; $("failv").textContent = e.target.value + "%"; };
+
+  for (let i = 0; i < 8; i++) enqueue();
+  enqueue(10);
+  // keep it lively without growing forever
+  setInterval(() => { if (!paused && document.visibilityState === "visible" && ready.length < 6) enqueue(); }, 1500);
+  setInterval(tick, 100);
+})();
+</script>
+</body>
+</html>
